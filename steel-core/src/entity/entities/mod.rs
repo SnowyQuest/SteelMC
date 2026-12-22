@@ -6,7 +6,8 @@ pub mod objects;
 pub use mobs::ambient::BatEntity;
 pub use mobs::hostile::{BlazeEntity, EndermanEntity, EndermiteEntity};
 pub use mobs::passive::{
-    ChickenEntity, CowEntity, MushroomCowEntity, PigEntity, SheepEntity, SquidEntity,
+    ChickenEntity, CowEntity, GlowSquidEntity, MushroomCowEntity, PigEntity, SheepEntity,
+    SquidEntity,
 };
 pub use objects::display_ui::{ItemFrameEntity, LeashFenceKnotEntity};
 pub use objects::effects::AreaEffectCloudEntity;

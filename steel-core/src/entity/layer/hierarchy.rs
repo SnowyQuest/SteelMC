@@ -55,6 +55,9 @@ layers! {
                         AnimalLayer "Animal" {
                             AbstractCowLayer "AbstractCow" {}
                         }
+                        AgeableWaterCreatureLayer "AgeableWaterCreature" {
+                            SquidLayer "Squid" {}
+                        }
                     }
                     MonsterLayer "Monster" {}
                 }

@@ -1,6 +1,7 @@
 //! Passive entity implementations.
 
 mod abstract_cow;
+mod ageable_water_creature;
 /// Those mobs are passive creatures that run away when attacked by a player.
 mod chicken;
 pub(crate) mod cow;
@@ -14,4 +15,4 @@ pub use cow::CowEntity;
 pub use mooshroom::MushroomCowEntity;
 pub use pig::PigEntity;
 pub use sheep::SheepEntity;
-pub use squid::SquidEntity;
+pub use squid::{GlowSquidEntity, SquidEntity};

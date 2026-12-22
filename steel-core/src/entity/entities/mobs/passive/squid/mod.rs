@@ -1,5 +1,8 @@
-//! Vanilla `Squid`, an `AgeableWaterCreature`.
+//! Vanilla `Squid`: the squid itself and what glow squids share with it on top
+//! of `AgeableWaterCreature`.
 
+mod component;
+mod glow_squid;
 mod goals;
 
 use std::f32::consts::{PI, TAU};
@@ -10,26 +13,24 @@ use glam::DVec3;
 
 use steel_macros::entity_behavior;
 use steel_math::{DEGREE_90, RAD_TO_DEG, trig, vector};
-use steel_registry::blocks::block_state_ext::BlockStateExt as _;
 use steel_registry::entity_data::ParticleData;
 use steel_registry::entity_type::EntityTypeRef;
-use steel_registry::fluid::FluidStateExt as _;
+use steel_registry::particle_type::ParticleTypeRef;
+use steel_registry::sound_event::SoundEventRef;
 use steel_registry::vanilla_entity_data::SquidEntityData;
 use steel_registry::vanilla_mob_effects::LEVITATION;
-use steel_registry::{
-    sound_events, vanilla_blocks, vanilla_damage_types, vanilla_entities, vanilla_particle_types,
-};
+use steel_registry::{sound_events, vanilla_particle_types};
 use steel_utils::entity_events::EntityStatus;
 use steel_utils::locks::SyncMutex;
 
+use super::ageable_water_creature;
 use crate::entity::EntityTable;
 use crate::entity::LivingTable;
 use crate::entity::MobTable;
-use crate::entity::ageable::{self, Age, AgeableProps, AgeableTable};
-use crate::entity::ai::path::PathType;
+use crate::entity::ageable::{self, Age, Ageable, AgeableProps, AgeableTable, Parts};
+use crate::entity::component::{Components as _, Has};
 use crate::entity::damage::DamageSource;
 use crate::entity::living_entity;
-use crate::entity::mob::{self};
 use crate::entity::prelude::*;
 use crate::entity::{
     EntityBase, EntityMovementEmission, EntityProps, LivingEntityBase, LivingProps, MobBase,
@@ -37,11 +38,11 @@ use crate::entity::{
 };
 use crate::physics::MoveResult;
 use crate::physics::MoverType;
-use crate::world::{LevelReader, World};
+use crate::world::World;
+use component::Swimming;
+pub use glow_squid::GlowSquidEntity;
 use goals::{SquidFleeGoal, SquidRandomMovementGoal};
 
-const MOVEMENT_THRESHOLD_SQR: f64 = 1.0e-5_f32 as f64;
-const MAX_AIR_SUPPLY: i32 = 300;
 /// The share of a stroke after which the tentacles push the squid.
 const STROKE_PUSH_START: f32 = 0.75;
 const STROKE_SPEED_ROLL_CHANCE: i32 = 10;
@@ -55,18 +56,211 @@ mod ink {
     pub const DIRECTION_SPREAD: f64 = 0.6;
 }
 
-/// The squid's swimming state.
-struct Swimming {
-    x_body_rot: f32,
-    x_body_rot_o: f32,
-    movement_vector: DVec3,
-    tentacle_speed: f32,
-    tentacle_movement: f32,
+pub trait Squid: Parts + Has<Swimming> {
+    fn squirt_sound(&self) -> SoundEventRef {
+        &sound_events::ENTITY_SQUID_SQUIRT
+    }
+
+    fn ink_particle(&self) -> ParticleTypeRef {
+        &vanilla_particle_types::SQUID_INK
+    }
+}
+
+/// `Squid`'s constructor chain: `Mob`'s constructor registers the squid goals
+/// before `AgeableWaterCreature`'s sets its malus.
+fn construct(mob_base: &MobBase) {
+    register_goals(mob_base);
+    ageable_water_creature::construct(mob_base);
+}
+
+fn register_goals(mob_base: &MobBase) {
+    let goal_selector = mob_base.goal_selector();
+    goal_selector.add_goal(0, SquidRandomMovementGoal);
+    goal_selector.add_goal(1, SquidFleeGoal::new());
+}
+
+/// Reports `false` for damage not caused by a mob, even when it was dealt.
+fn hurt<E: Squid>(squid: &E, world: &World, source: &DamageSource, amount: f32) -> bool {
+    let hurt = living_entity::hurt(squid, world, source, amount);
+    if hurt && squid.living().last_hurt_by_mob().is_some() {
+        spawn_ink(squid);
+        return true;
+    }
+    false
+}
+
+#[must_use]
+const fn entity_props<E: Squid>() -> EntityProps<E, SquidLayer> {
+    EntityProps {
+        default_gravity: |_| 0.08,
+        movement_emission: |_| EntityMovementEmission::Events,
+        hurt: hurt::<E>,
+        ..ageable_water_creature::entity_props().inherited()
+    }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the table entry fixes the signature"
+)]
+fn breed_offspring<E: Squid + FromEntityBase>(
+    parent: &E,
+    world: &Arc<World>,
+    _: &Ageable<'_>,
+) -> Option<SharedEntity> {
+    Some(E::new(
+        parent.entity_type(),
+        next_entity_id(),
+        parent.position(),
+        Arc::downgrade(world),
+    ))
+}
+
+#[must_use]
+const fn ageable_props<E: Squid + FromEntityBase>() -> AgeableProps<E, SquidLayer> {
+    AgeableProps {
+        breed_offspring: breed_offspring::<E>,
+        ..ageable_water_creature::ageable_props().inherited()
+    }
+}
+
+#[must_use]
+const fn mob_props<E: Squid>() -> MobProps<E, SquidLayer> {
+    MobProps {
+        ambient_sound: |_| Some(&sound_events::ENTITY_SQUID_AMBIENT),
+        // Squids, unlike other water creatures, can be leashed.
+        mob_can_be_leashed: |_| true,
+        ..ageable_water_creature::mob_props().inherited()
+    }
+}
+
+fn ai_step<E: Squid>(squid: &E) -> Option<MoveResult> {
+    let movement = ageable::ai_step(squid);
+    swim(squid);
+    movement
+}
+
+#[must_use]
+const fn living_props<E: Squid>() -> LivingProps<E, SquidLayer> {
+    LivingProps {
+        sound_volume: |_| 0.4,
+        hurt_sound: |_, _| Some(&sound_events::ENTITY_SQUID_HURT),
+        death_sound: |_| Some(&sound_events::ENTITY_SQUID_DEATH),
+        ai_step: ai_step::<E>,
+        // `Squid.travel` moves without `super`'s physics.
+        travel: |squid, _| squid.move_entity(MoverType::SelfMovement, squid.velocity()),
+        ..ageable_water_creature::living_props().inherited()
+    }
+}
+
+/// Rotates `local` from squid-local space into world space.
+fn rotate_vector<E: Squid>(squid: &E, local: DVec3) -> DVec3 {
+    let x_rot = squid
+        .get::<Swimming>()
+        .state
+        .lock()
+        .x_body_rot_o
+        .to_radians();
+    let y_rot = -squid
+        .living()
+        .living_rotation_state()
+        .y_body_rot_o()
+        .to_radians();
+    vector::y_rot(vector::x_rot(local, x_rot), y_rot)
+}
+
+fn spawn_ink<E: Squid>(squid: &E) {
+    let Some(world) = squid.level() else {
+        return;
+    };
+    squid.living().make_sound(Some(squid.squirt_sound()));
+
+    let position = squid.position() + rotate_vector(squid, DVec3::new(0.0, -1.0, 0.0));
+    let particle_position = position + DVec3::new(0.0, 0.5, 0.0);
+    let particle = ParticleData::simple(squid.ink_particle());
+    let position_scale = if squid.living().is_baby() {
+        ink::BABY_POSITION_SCALE
+    } else {
+        ink::ADULT_POSITION_SCALE
+    };
+    for _ in 0..ink::PARTICLE_COUNT {
+        let direction = rotate_vector(
+            squid,
+            DVec3::new(
+                f64::from(rand::random::<f32>()) * ink::DIRECTION_SPREAD
+                    - ink::DIRECTION_SPREAD / 2.0,
+                -1.0,
+                f64::from(rand::random::<f32>()) * ink::DIRECTION_SPREAD
+                    - ink::DIRECTION_SPREAD / 2.0,
+            ),
+        );
+
+        let speed = direction * f64::from(position_scale + rand::random::<f32>() * 2.0);
+        world.send_particles(particle.clone(), particle_position, 0, speed, 0.1);
+    }
+}
+
+fn swim<E: Squid>(squid: &E) {
+    let (tentacle_movement, movement_vector, stroke_ended) = {
+        let mut swimming = squid.get::<Swimming>().state.lock();
+        swimming.x_body_rot_o = swimming.x_body_rot;
+        swimming.tentacle_movement += swimming.tentacle_speed;
+
+        let stroke_ended = f64::from(swimming.tentacle_movement) > TAU_F64;
+        if stroke_ended {
+            swimming.tentacle_movement -= TAU;
+            if rand::random_range(0..STROKE_SPEED_ROLL_CHANCE) == 0 {
+                swimming.tentacle_speed = Swimming::random_tentacle_speed();
+            }
+        }
+
+        (
+            swimming.tentacle_movement,
+            swimming.movement_vector,
+            stroke_ended,
+        )
+    };
+
+    if stroke_ended {
+        squid.broadcast_entity_event(EntityStatus::SquidAnimSynch);
+    }
+
+    if squid.is_in_water() {
+        // VANILLA CLIENT-LOCAL: the tentacle angle and rotate speed.
+        if tentacle_movement < PI {
+            if tentacle_movement / PI > STROKE_PUSH_START {
+                squid.set_velocity(movement_vector);
+            }
+        } else {
+            squid.set_velocity(squid.velocity() * WATER_DRAG);
+        }
+
+        let movement = squid.velocity();
+        let living = squid.living();
+        let y_body_rot = living.y_body_rot();
+        let y_body_rot = y_body_rot
+            + (-(trig::atan2(movement.x, movement.z) as f32) * RAD_TO_DEG - y_body_rot) * 0.1;
+        living.set_y_body_rot(y_body_rot);
+        squid.base().set_y_rot(y_body_rot);
+
+        let horizontal = horizontal_distance(movement);
+        let mut swimming = squid.get::<Swimming>().state.lock();
+
+        swimming.x_body_rot += (-(trig::atan2(horizontal, movement.y) as f32) * RAD_TO_DEG
+            - swimming.x_body_rot)
+            * 0.1;
+    } else {
+        let y = match squid.living().mob_effect(LEVITATION) {
+            Some(levitation) => 0.05 * f64::from(levitation.amplifier() + 1),
+            None => squid.velocity().y - squid.gravity(),
+        };
+        squid.set_velocity(DVec3::new(0.0, y * f64::from(squid.air_drag()), 0.0));
+        let mut swimming = squid.get::<Swimming>().state.lock();
+        swimming.x_body_rot += (-DEGREE_90 - swimming.x_body_rot) * 0.02;
+    }
 }
 
 /// A squid.
-// TODO: `AgeableWaterCreature.checkSpawnObstruction` (`isUnobstructed`)
-// once `Mob.checkSpawnObstruction` is a mob property.
 #[entity_behavior(class = "Squid", spawn_rule)]
 #[derive(Entity)]
 pub struct SquidEntity {
@@ -78,7 +272,8 @@ pub struct SquidEntity {
     mob_base: MobBase,
     #[entity(component)]
     age: Age,
-    swimming: SyncMutex<Swimming>,
+    #[entity(component)]
+    swimming: Swimming,
     entity_data: SyncMutex<SquidEntityData>,
 }
 
@@ -90,247 +285,35 @@ impl FromEntityBase for SquidEntity {
             base,
             entity_type,
             living_base,
-            mob_base: MobBase::new(Self::construct),
+            mob_base: MobBase::new(construct),
             age: Age::new(),
-            swimming: SyncMutex::new(Swimming {
-                x_body_rot: 0.0,
-                x_body_rot_o: 0.0,
-                movement_vector: DVec3::ZERO,
-                tentacle_speed: 1.0 / (rand::random::<f32>() + 1.0) * 0.2,
-                tentacle_movement: 0.0,
-            }),
+            swimming: Swimming::new(),
             entity_data: SyncMutex::new(entity_data),
         }
     }
 }
 
+impl SquidEntity {
+    pub(crate) const SPAWN_RULE: SpawnRule = ageable_water_creature::SURFACE_SPAWN_RULE;
+}
+
+impl Squid for SquidEntity {}
+
 impl EntityTable for SquidEntity {
-    type Layer = AgeableLayer;
-    const ENTITY: EntityProps<Self> = EntityProps {
-        default_gravity: |_| 0.08,
-        movement_emission: |_| EntityMovementEmission::Events,
-        // `AgeableWaterCreature.isPushedByFluid`.
-        is_pushed_by_fluid: |_| false,
-        base_tick: Self::water_creature_base_tick,
-        hurt: Self::entity_hurt,
-        ..ageable::entity_props()
-    };
+    type Layer = SquidLayer;
+    const ENTITY: EntityProps<Self> = entity_props();
 }
 
 impl AgeableTable for SquidEntity {
-    const AGEABLE: AgeableProps<Self> = AgeableProps {
-        breed_offspring: |parent, world, _| {
-            let squid: SharedEntity = SquidEntity::new(
-                &vanilla_entities::SQUID,
-                next_entity_id(),
-                parent.position(),
-                Arc::downgrade(world),
-            );
-            Some(squid)
-        },
-        ..AgeableProps::new()
-    };
-}
-
-impl SquidEntity {
-    /// `Squid.hurtServer` after `super`: a squid hurt by a mob squirts ink.
-    fn entity_hurt(&self, world: &World, source: &DamageSource, amount: f32) -> bool {
-        let hurt = living_entity::hurt(self, world, source, amount);
-        if hurt && self.living().last_hurt_by_mob().is_some() {
-            self.spawn_ink();
-            return true;
-        }
-        false
-    }
-
-    /// Vanilla `SpawnPlacements` predicate:
-    /// `AgeableWaterCreature.checkSurfaceAgeableWaterCreatureSpawnRules`.
-    pub(crate) const SPAWN_RULE: SpawnRule = |_, level, _, pos, _| {
-        let sea_level = LevelReader::sea_level(level);
-        (sea_level - 13..=sea_level).contains(&pos.y())
-            && level
-                .get_block_state(pos.below())
-                .get_fluid_state()
-                .is_water()
-            && level.get_block_state(pos.above()).get_block() == &vanilla_blocks::WATER
-    };
-
-    /// `Squid`'s constructor chain: its goals, then its own water malus.
-    fn construct(mob_base: &MobBase) {
-        Self::register_goals(mob_base);
-        mob_base
-            .pathfinding_malus()
-            .lock()
-            .set(PathType::Water, 0.0);
-    }
-
-    fn register_goals(mob_base: &MobBase) {
-        let goal_selector = mob_base.goal_selector();
-        goal_selector.add_goal(0, SquidRandomMovementGoal);
-        goal_selector.add_goal(1, SquidFleeGoal::new());
-    }
-
-    /// Whether the squid is set to move somewhere.
-    fn has_movement_vector(&self) -> bool {
-        self.swimming.lock().movement_vector.length_squared() > MOVEMENT_THRESHOLD_SQR
-    }
-
-    fn set_movement_vector(&self, movement_vector: DVec3) {
-        self.swimming.lock().movement_vector = movement_vector;
-    }
-
-    /// `AgeableWaterCreature.baseTick` around `super.baseTick()`: squids
-    /// drown on land.
-    fn water_creature_base_tick(&self) {
-        let air_supply = self.air_supply();
-        mob::base_tick(self);
-        if self.is_alive() && !self.is_in_water() {
-            self.set_air_supply(air_supply - 1);
-            if self.living().should_take_drowning_damage() {
-                self.set_air_supply(0);
-                if let Some(world) = self.level() {
-                    let drown = DamageSource::environment(&vanilla_damage_types::DROWN);
-                    self.hurt(&world, &drown, 2.0);
-                }
-            }
-        } else {
-            self.set_air_supply(MAX_AIR_SUPPLY);
-        }
-    }
-
-    /// `Squid.rotateVector`: from squid-local space into world space.
-    fn rotate_vector(&self, local: DVec3) -> DVec3 {
-        let x_rot = self.swimming.lock().x_body_rot_o.to_radians();
-        let y_rot = -self
-            .living()
-            .living_rotation_state()
-            .y_body_rot_o()
-            .to_radians();
-        vector::y_rot(vector::x_rot(local, x_rot), y_rot)
-    }
-
-    fn spawn_ink(&self) {
-        let Some(world) = self.level() else {
-            return;
-        };
-        self.living()
-            .make_sound(Some(&sound_events::ENTITY_SQUID_SQUIRT));
-
-        let position = self.position() + self.rotate_vector(DVec3::new(0.0, -1.0, 0.0));
-        let particle_position = position + DVec3::new(0.0, 0.5, 0.0);
-        let particle = ParticleData::simple(&vanilla_particle_types::SQUID_INK);
-        let position_scale = if self.living().is_baby() {
-            ink::BABY_POSITION_SCALE
-        } else {
-            ink::ADULT_POSITION_SCALE
-        };
-        for _ in 0..ink::PARTICLE_COUNT {
-            let direction = self.rotate_vector(DVec3::new(
-                f64::from(rand::random::<f32>()) * ink::DIRECTION_SPREAD
-                    - ink::DIRECTION_SPREAD / 2.0,
-                -1.0,
-                f64::from(rand::random::<f32>()) * ink::DIRECTION_SPREAD
-                    - ink::DIRECTION_SPREAD / 2.0,
-            ));
-
-            let speed = direction * f64::from(position_scale + rand::random::<f32>() * 2.0);
-            world.send_particles(particle.clone(), particle_position, 0, speed, 0.1);
-        }
-    }
-
-    /// `Squid.aiStep` after `super`: strokes its tentacles, swims along its
-    /// movement vector in water and sinks outside it, and turns to face its
-    /// movement.
-    fn swim(&self) {
-        let (tentacle_movement, movement_vector, stroke_ended) = {
-            let mut swimming = self.swimming.lock();
-            swimming.x_body_rot_o = swimming.x_body_rot;
-            swimming.tentacle_movement += swimming.tentacle_speed;
-
-            let stroke_ended = f64::from(swimming.tentacle_movement) > TAU_F64;
-            if stroke_ended {
-                swimming.tentacle_movement -= TAU;
-                if rand::random_range(0..STROKE_SPEED_ROLL_CHANCE) == 0 {
-                    swimming.tentacle_speed = 1.0 / (rand::random::<f32>() + 1.0) * 0.2;
-                }
-            }
-
-            (
-                swimming.tentacle_movement,
-                swimming.movement_vector,
-                stroke_ended,
-            )
-        };
-
-        if stroke_ended {
-            self.broadcast_entity_event(EntityStatus::SquidAnimSynch);
-        }
-
-        if self.is_in_water() {
-            // VANILLA CLIENT-LOCAL: the tentacle angle and rotate speed.
-            if tentacle_movement < PI {
-                if tentacle_movement / PI > STROKE_PUSH_START {
-                    self.set_velocity(movement_vector);
-                }
-            } else {
-                self.set_velocity(self.velocity() * WATER_DRAG);
-            }
-
-            let movement = self.velocity();
-            let living = self.living();
-            let y_body_rot = living.y_body_rot();
-            let y_body_rot = y_body_rot
-                + (-(trig::atan2(movement.x, movement.z) as f32) * RAD_TO_DEG - y_body_rot) * 0.1;
-            living.set_y_body_rot(y_body_rot);
-            self.base().set_y_rot(y_body_rot);
-
-            let horizontal = horizontal_distance(movement);
-            let mut swimming = self.swimming.lock();
-
-            swimming.x_body_rot += (-(trig::atan2(horizontal, movement.y) as f32) * RAD_TO_DEG
-                - swimming.x_body_rot)
-                * 0.1;
-        } else {
-            let y = match self.living().mob_effect(LEVITATION) {
-                Some(levitation) => 0.05 * f64::from(levitation.amplifier() + 1),
-                None => self.velocity().y - self.gravity(),
-            };
-            self.set_velocity(DVec3::new(0.0, y * f64::from(self.air_drag()), 0.0));
-            let mut swimming = self.swimming.lock();
-            swimming.x_body_rot += (-DEGREE_90 - swimming.x_body_rot) * 0.02;
-        }
-    }
-
-    fn living_ai_step(&self) -> Option<MoveResult> {
-        let movement = ageable::ai_step(self);
-        self.swim();
-        movement
-    }
+    const AGEABLE: AgeableProps<Self> = ageable_props();
 }
 
 impl MobTable for SquidEntity {
-    const MOB: MobProps<Self> = MobProps {
-        ambient_sound: |_| Some(&sound_events::ENTITY_SQUID_AMBIENT),
-        // `AgeableWaterCreature.getAmbientSoundInterval`.
-        ambient_sound_interval: |_| 120,
-        // Squids, unlike other water creatures, can be leashed.
-        mob_can_be_leashed: |_| true,
-        ..ageable::mob_props()
-    };
+    const MOB: MobProps<Self> = mob_props();
 }
 
 impl LivingTable for SquidEntity {
-    const LIVING: LivingProps<Self> = LivingProps {
-        sound_volume: |_| 0.4,
-        hurt_sound: |_, _| Some(&sound_events::ENTITY_SQUID_HURT),
-        death_sound: |_| Some(&sound_events::ENTITY_SQUID_DEATH),
-        ai_step: Self::living_ai_step,
-        // `Squid.travel` moves without `super`'s physics.
-        travel: |squid, _| squid.move_entity(MoverType::SelfMovement, squid.velocity()),
-        // `AgeableWaterCreature.getBaseExperienceReward`, which replaces `Mob`'s.
-        base_experience_reward: |_| 1 + rand::random_range(0..3),
-        ..ageable::living_props()
-    };
+    const LIVING: LivingProps<Self> = living_props();
 }
 
 #[cfg(test)]
